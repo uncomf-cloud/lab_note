@@ -223,19 +223,25 @@ def create_experiment(
     author: str = "",
     tags: Optional[List[str]] = None,
     summary: str = "",
-    content: str = ""
+    content: str = "",
+    design_ref: str = "",
+    source_refs: Optional[List[str]] = None,
+    reagent_lots: Optional[List[str]] = None,
 ) -> str:
-    """Create a new experiment note under laboratory/projects/<project_id>/experiments/<YYYY-MM-DD_title>/.
+    """Create a new experiment note under laboratory/projects/<project_id>/experiments/in_progress/<YYYY-MM-DD_title>/.
     If protocol_id is provided, the protocol checklist is automatically embedded into the note content.
     
     Args:
         project_id: Project identifier (e.g. 'B02_SDF4', '01_tNP_assay').
-        title: Title of the experiment.
+        title: Title of the experiment (max 30 chars).
         protocol_id: Optional registered protocol ID (e.g. 'standard_pcr') to embed its procedure.
         author: Experimenter or agent name.
-        tags: List of searchable keyword tags.
-        summary: Brief summary of the experiment objective.
-        content: Optional custom Markdown body. If omitted and protocol_id is given, protocol content is used. Math and statistical metrics (e.g. $R^2 = 0.9996$, $p < 0.05$) should be written in LaTeX notation ($...$ or $$...$$).
+        tags: List of searchable keyword tags (1-5 items).
+        summary: Brief summary of the experiment objective (max 50 chars).
+        content: Optional custom Markdown body. If omitted and protocol_id is given, protocol content is used.
+        design_ref: Optional project-relative path to study_spec.json / design_matrix.csv.
+        source_refs: Optional flat list of citation keys or curation output paths.
+        reagent_lots: Optional flat list of reagent lot identifiers.
     """
     try:
         proto_id = protocol_id if protocol_id else None
@@ -248,7 +254,10 @@ def create_experiment(
             author=author,
             tags=tags or [],
             summary=summary,
-            initial_content=init_content
+            initial_content=init_content,
+            design_ref=design_ref or None,
+            source_refs=source_refs,
+            reagent_lots=reagent_lots,
         )
         return json.dumps({
             "status": "success",
@@ -269,9 +278,12 @@ def update_experiment(
     author: str = "",
     tags: Optional[List[str]] = None,
     summary: str = "",
-    protocol_id: str = ""
+    protocol_id: str = "",
+    design_ref: Optional[str] = None,
+    source_refs: Optional[List[str]] = None,
+    reagent_lots: Optional[List[str]] = None,
 ) -> str:
-    """Update an existing experiment note (metadata and Markdown content).
+    """Update an existing experiment note while preserving existing traceability Frontmatter fields.
     
     Args:
         project_id: Project identifier (e.g. 'B02_SDF4', '01_tNP_assay').
@@ -280,9 +292,12 @@ def update_experiment(
         content: Updated Markdown body (observations, results, discussion). Math and statistical metrics (e.g. $R^2 = 0.9996$, $p < 0.05$) should be written in LaTeX notation ($...$ or $$...$$).
         status: Progress status ('in_progress', 'completed').
         author: Experimenter or agent name.
-        tags: List of tags.
-        summary: Updated summary.
-        protocol_id: Associated protocol ID.
+        tags: List of tags (None preserves existing tags).
+        summary: Updated summary (empty preserves existing summary).
+        protocol_id: Associated protocol ID (empty preserves existing protocol_id).
+        design_ref: Optional updated design_ref (None preserves existing value).
+        source_refs: Optional updated source_refs list (None preserves existing list).
+        reagent_lots: Optional updated reagent_lots list (None preserves existing list).
     """
     try:
         updated = storage.update_experiment(
@@ -292,9 +307,12 @@ def update_experiment(
             content=content,
             status=status,
             author=author,
-            tags=tags or [],
+            tags=tags,
             summary=summary,
-            protocol_id=protocol_id
+            protocol_id=protocol_id,
+            design_ref=design_ref,
+            source_refs=source_refs,
+            reagent_lots=reagent_lots,
         )
         if not updated:
             return json.dumps({
@@ -305,6 +323,77 @@ def update_experiment(
             "status": "success",
             "message": f"Experiment '{experiment_id}' updated successfully.",
             "experiment": updated
+        }, ensure_ascii=False, indent=2)
+    except Exception as e:
+        return json.dumps({"status": "error", "message": str(e)}, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def complete_experiment(
+    project_id: str,
+    experiment_id: str,
+    conclusion_note: str = "",
+    reviewer: str = "",
+    require_rawdata: bool = True,
+) -> str:
+    """Finalize an in_progress experiment note after verifying rawdata/ and move it to completed/.
+
+    Args:
+        project_id: Project identifier (e.g. '01_tNP_assay').
+        experiment_id: Experiment directory name under in_progress/.
+        conclusion_note: Optional final review/conclusion text appended under '## 考察'.
+        reviewer: Optional reviewer name (e.g. 'data-reviewer').
+        require_rawdata: If true (default), reject completion when rawdata/ contains no measurement files.
+    """
+    try:
+        completed = storage.complete_experiment(
+            project_id=project_id,
+            experiment_id=experiment_id,
+            conclusion_note=conclusion_note,
+            reviewer=reviewer,
+            require_rawdata=require_rawdata,
+        )
+        return json.dumps({
+            "status": "success",
+            "message": f"Experiment '{experiment_id}' completed and moved to completed/.",
+            "experiment": completed,
+        }, ensure_ascii=False, indent=2)
+    except Exception as e:
+        return json.dumps({"status": "error", "message": str(e)}, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def reassay_experiment(
+    project_id: str,
+    experiment_id: str,
+    reason: str,
+    new_title: str = "",
+    modifications: str = "",
+    author: str = "",
+) -> str:
+    """Create a linked RE-ASSAY experiment note in in_progress/ without altering parent rawdata or completed notes.
+
+    Args:
+        project_id: Project identifier (e.g. '01_tNP_assay').
+        experiment_id: Parent experiment directory name (in in_progress/ or completed/).
+        reason: Reason for re-assay (e.g. 'CV%超過のため再測定').
+        new_title: Optional title for the new note (max 30 chars). Auto-generated if omitted.
+        modifications: Optional newline-separated procedure modifications for the re-assay.
+        author: Experimenter or agent name.
+    """
+    try:
+        created = storage.reassay_experiment(
+            project_id=project_id,
+            experiment_id=experiment_id,
+            reason=reason,
+            new_title=new_title,
+            modifications=modifications,
+            author=author,
+        )
+        return json.dumps({
+            "status": "success",
+            "message": f"Re-assay experiment created from '{experiment_id}' in in_progress/.",
+            "experiment": created,
         }, ensure_ascii=False, indent=2)
     except Exception as e:
         return json.dumps({"status": "error", "message": str(e)}, ensure_ascii=False, indent=2)

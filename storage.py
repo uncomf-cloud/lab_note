@@ -22,6 +22,15 @@ ensure_workspace_dirs()
 STATUS_IN_PROGRESS = "in_progress"
 STATUS_COMPLETED = "completed"
 VALID_STATUSES = [STATUS_IN_PROGRESS, STATUS_COMPLETED]
+OPTIONAL_EXPERIMENT_META_KEYS = (
+    "design_ref",
+    "source_refs",
+    "reagent_lots",
+    "parent_experiment_id",
+    "reassay_reason",
+    "completed_at",
+    "reviewer",
+)
 
 def _slugify(text: str) -> str:
     """Convert text to safe filename slug."""
@@ -600,7 +609,7 @@ def get_experiment(project_id: str, experiment_id: str) -> Optional[Dict[str, An
                 "rel_path": f"/api/projects/{project_id}/experiments/{experiment_id}/files/{f.name}"
             })
             
-    return {
+    exp_data = {
         "id": experiment_id,
         "project_id": project_id,
         "title": meta.get("title", experiment_id),
@@ -616,6 +625,10 @@ def get_experiment(project_id: str, experiment_id: str) -> Optional[Dict[str, An
         "attachments": attachments,
         "dir_path": str(exp_dir)
     }
+    for opt_key in OPTIONAL_EXPERIMENT_META_KEYS:
+        if opt_key in meta and meta[opt_key] not in (None, "", []):
+            exp_data[opt_key] = meta[opt_key]
+    return exp_data
 
 def create_experiment(
     project_id: str,
@@ -626,7 +639,11 @@ def create_experiment(
     tags: Optional[List[str]] = None,
     summary: str = "",
     initial_content: Optional[str] = None,
-    status: str = STATUS_IN_PROGRESS
+    status: str = STATUS_IN_PROGRESS,
+    design_ref: Optional[str] = None,
+    source_refs: Optional[List[str]] = None,
+    reagent_lots: Optional[List[str]] = None,
+    extra_metadata: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Create a new experiment note under laboratory/projects/{project_id}/experiments/{status}/."""
     ensure_workspace_dirs()
@@ -689,7 +706,7 @@ def create_experiment(
 """
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    metadata = {
+    metadata: Dict[str, Any] = {
         "id": exp_id,
         "project_id": project_id,
         "title": title,
@@ -702,6 +719,20 @@ def create_experiment(
         "created_at": now_str,
         "updated_at": now_str
     }
+    if design_ref and str(design_ref).strip():
+        metadata["design_ref"] = str(design_ref).strip()
+    if source_refs:
+        clean_srcs = [str(x).strip() for x in source_refs if str(x).strip()]
+        if clean_srcs:
+            metadata["source_refs"] = clean_srcs
+    if reagent_lots:
+        clean_lots = [str(x).strip() for x in reagent_lots if str(x).strip()]
+        if clean_lots:
+            metadata["reagent_lots"] = clean_lots
+    if extra_metadata:
+        for k, v in extra_metadata.items():
+            if v not in (None, "", []):
+                metadata[k] = v
     
     note_path = exp_dir / "note.md"
     post = frontmatter.Post(content, **metadata)
@@ -750,9 +781,13 @@ def update_experiment(
     author: str = "",
     tags: Optional[List[str]] = None,
     summary: str = "",
-    protocol_id: str = ""
+    protocol_id: str = "",
+    design_ref: Optional[str] = None,
+    source_refs: Optional[List[str]] = None,
+    reagent_lots: Optional[List[str]] = None,
+    extra_metadata: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Update an existing experiment note and automatically move directory if status changes."""
+    """Update an existing experiment note while preserving traceability Frontmatter keys."""
     exp_dir = _find_experiment_dir(project_id, experiment_id)
     if not exp_dir or not exp_dir.exists():
         return None
@@ -776,25 +811,197 @@ def update_experiment(
             note_path = exp_dir / "note.md"
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    metadata = {
+    metadata = dict(meta)
+    metadata.update({
         "id": experiment_id,
         "project_id": project_id,
         "title": title,
         "date": date_str or meta.get("date", datetime.now().strftime("%Y-%m-%d")),
         "status": status,
-        "protocol_id": protocol_id or meta.get("protocol_id", ""),
-        "author": author or meta.get("author", ""),
+        "protocol_id": protocol_id if protocol_id else meta.get("protocol_id", ""),
+        "author": author if author else meta.get("author", ""),
         "tags": tags if tags is not None else meta.get("tags", []),
-        "summary": summary,
+        "summary": summary if summary else meta.get("summary", ""),
         "created_at": meta.get("created_at", now_str),
         "updated_at": now_str
-    }
+    })
+    if design_ref is not None:
+        clean_ref = str(design_ref).strip()
+        if clean_ref:
+            metadata["design_ref"] = clean_ref
+        else:
+            metadata.pop("design_ref", None)
+    if source_refs is not None:
+        clean_srcs = [str(x).strip() for x in source_refs if str(x).strip()]
+        if clean_srcs:
+            metadata["source_refs"] = clean_srcs
+        else:
+            metadata.pop("source_refs", None)
+    if reagent_lots is not None:
+        clean_lots = [str(x).strip() for x in reagent_lots if str(x).strip()]
+        if clean_lots:
+            metadata["reagent_lots"] = clean_lots
+        else:
+            metadata.pop("reagent_lots", None)
+    if extra_metadata:
+        for k, v in extra_metadata.items():
+            if v in (None, "", []):
+                metadata.pop(k, None)
+            else:
+                metadata[k] = v
     
     post = frontmatter.Post(content, **metadata)
     with open(note_path, "w", encoding="utf-8") as f:
         f.write(frontmatter.dumps(post))
         
     return get_experiment(project_id, experiment_id)
+
+
+def complete_experiment(
+    project_id: str,
+    experiment_id: str,
+    conclusion_note: str = "",
+    reviewer: str = "",
+    require_rawdata: bool = True,
+) -> Dict[str, Any]:
+    """Validate rawdata/sections, append final conclusion, and move experiment to completed/."""
+    exp_dir = _find_experiment_dir(project_id, experiment_id)
+    if not exp_dir or not exp_dir.exists():
+        raise FileNotFoundError(f"Experiment '{experiment_id}' not found in project '{project_id}'.")
+    note_path = exp_dir / "note.md"
+    if not note_path.exists():
+        raise FileNotFoundError(f"note.md not found for experiment '{experiment_id}'.")
+
+    post = frontmatter.load(str(note_path), encoding="utf-8")
+    meta = dict(post.metadata or {})
+
+    if exp_dir.parent.name == STATUS_COMPLETED or meta.get("status") == STATUS_COMPLETED:
+        raise ValueError(f"Experiment '{experiment_id}' is already completed and immutable.")
+
+    rawdata_dir = exp_dir / "rawdata"
+    if require_rawdata:
+        ignored = {"thumbs.db", "desktop.ini"}
+        raw_files = [
+            f for f in rawdata_dir.iterdir()
+            if f.is_file() and not f.name.startswith(".") and f.name.lower() not in ignored
+        ] if rawdata_dir.is_dir() else []
+        if not raw_files:
+            raise ValueError(
+                f"rawdata/ is empty for '{experiment_id}'. Store measurement raw data in rawdata/ or pass require_rawdata=False."
+            )
+
+    content = post.content or ""
+    if not re.search(r"^##\s+結果(?:\s|$)", content, re.MULTILINE):
+        raise ValueError("Required section '## 結果' is missing in note.md.")
+    if not re.search(r"^##\s+考察(?:\s|$)", content, re.MULTILINE):
+        raise ValueError("Required section '## 考察' is missing in note.md.")
+
+    clean_conclusion = (conclusion_note or "").strip()
+    if clean_conclusion:
+        disc_m = re.search(r"^##\s+考察[^\n]*\n", content, re.MULTILINE)
+        if disc_m:
+            next_h = re.search(r"^##\s+", content[disc_m.end():], re.MULTILINE)
+            insert_pos = disc_m.end() + next_h.start() if next_h else len(content)
+            prefix = content[:insert_pos].rstrip()
+            suffix = content[insert_pos:]
+            block = f"\n\n{clean_conclusion}\n"
+            content = prefix + block + ("\n" + suffix.lstrip() if suffix.strip() else "")
+
+    dest_dir = _get_status_dir(project_id, STATUS_COMPLETED) / experiment_id
+    if dest_dir.exists() and dest_dir.resolve() != exp_dir.resolve():
+        raise FileExistsError(f"Destination already exists in completed/: {dest_dir}")
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    meta["status"] = STATUS_COMPLETED
+    meta["completed_at"] = now_str
+    meta["updated_at"] = now_str
+    if reviewer and reviewer.strip():
+        meta["reviewer"] = reviewer.strip()
+
+    if exp_dir.resolve() != dest_dir.resolve():
+        shutil.move(str(exp_dir), str(dest_dir))
+        note_path = dest_dir / "note.md"
+
+    updated_post = frontmatter.Post(content, **meta)
+    note_path.write_text(frontmatter.dumps(updated_post), encoding="utf-8")
+    return get_experiment(project_id, experiment_id)
+
+
+def reassay_experiment(
+    project_id: str,
+    experiment_id: str,
+    reason: str,
+    new_title: str = "",
+    modifications: str = "",
+    author: str = "",
+) -> Dict[str, Any]:
+    """Create a linked RE-ASSAY experiment under in_progress/ without mutating parent rawdata or completed notes."""
+    clean_reason = (reason or "").strip()
+    if not clean_reason:
+        raise ValueError("Re-assay reason must not be empty.")
+
+    parent = get_experiment(project_id, experiment_id)
+    if not parent:
+        raise FileNotFoundError(f"Parent experiment '{experiment_id}' not found in project '{project_id}'.")
+
+    if new_title and new_title.strip():
+        target_title = new_title.strip()
+        if len(target_title) > 30:
+            raise ValueError("new_title must be 30 characters or fewer.")
+    else:
+        base_title = re.sub(r"(?:_再検|\(再検\))$", "", str(parent.get("title") or experiment_id)).strip()
+        target_title = f"{base_title[:27].rstrip()}_再検"
+
+    reassay_summary = f"再検: {clean_reason}"[:50]
+    raw_tags = [str(t).strip() for t in (parent.get("tags") or []) if str(t).strip()][:5]
+    if not raw_tags:
+        raw_tags = ["再検"]
+
+    proc_match = re.search(
+        r"^##\s+実験手順・方法\s*\n(.*?)(?=^##\s+|\Z)",
+        parent.get("content") or "",
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    proc_body = proc_match.group(1).strip() if proc_match else ""
+    if not proc_body:
+        proc_body = "- [ ] 元実験の手順に従い再測定を実施する。"
+
+    if modifications and modifications.strip():
+        mod_lines = [
+            f"- [ ] 【再検変更点】{ln.strip().lstrip('- ').strip()}"
+            for ln in modifications.strip().splitlines()
+            if ln.strip()
+        ]
+        if mod_lines:
+            proc_body = f"{proc_body}\n" + "\n".join(mod_lines)
+
+    reassay_content = (
+        f"## 目的\n"
+        f"- 元実験 `{experiment_id}` の再検を実施する（理由: {clean_reason}）。\n\n"
+        f"## 実験手順・方法\n"
+        f"{proc_body}\n\n"
+        f"## 結果\n"
+        f"- \n\n"
+        f"## 考察\n"
+    )
+
+    return create_experiment(
+        project_id=project_id,
+        title=target_title,
+        protocol_id=parent.get("protocol_id") or None,
+        author=author.strip() if author and author.strip() else str(parent.get("author") or "protocol-designer"),
+        tags=raw_tags,
+        summary=reassay_summary,
+        initial_content=reassay_content,
+        status=STATUS_IN_PROGRESS,
+        design_ref=parent.get("design_ref"),
+        source_refs=parent.get("source_refs"),
+        reagent_lots=parent.get("reagent_lots"),
+        extra_metadata={
+            "parent_experiment_id": experiment_id,
+            "reassay_reason": clean_reason,
+        },
+    )
 
 def delete_experiment(project_id: str, experiment_id: str) -> bool:
     """Delete an experiment folder and its attachments."""
